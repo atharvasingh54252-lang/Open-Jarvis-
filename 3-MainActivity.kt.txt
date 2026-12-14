@@ -1,0 +1,126 @@
+package com.example.jarvis
+
+import android.Manifest.permission.*
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.AlarmClock
+import android.provider.ContactsContract.CommonDataKinds.Phone
+import android.provider.MediaStore
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.app.SearchManager
+import android.view.Gravity
+import android.widget.*
+import java.util.Locale
+
+class MainActivity : Activity(), TextToSpeech.OnInitListener {
+    private lateinit var tts: TextToSpeech
+    private lateinit var out: TextView
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        tts = TextToSpeech(this, this)
+        out = TextView(this).apply {
+            text = "Tap the button and speak, sir.\n\nTry: open Chrome, call Aanya, text Aanya saying hello, set timer for 5 minutes, set alarm for 7:30 am, navigate to airport, play Arijit Singh, or just ask anything to search it."
+            textSize = 18f; gravity = Gravity.CENTER; setTextColor(0xFFD8F3FF.toInt()); setPadding(48, 48, 48, 48)
+        }
+        val btn = Button(this).apply { text = "🎙  Speak"; textSize = 22f; setOnClickListener { listen() } }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setBackgroundColor(0xFF03101A.toInt()); addView(out); addView(btn)
+        })
+        requestPermissions(arrayOf(READ_CONTACTS, CALL_PHONE, RECORD_AUDIO), 1)
+    }
+
+    override fun onInit(s: Int) { tts.language = Locale.UK }
+
+    private fun say(t: String) { out.text = t; tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "j") }
+
+    private fun listen() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Yes, sir?")
+        try { startActivityForResult(i, 100) } catch (e: Exception) { say("Speech recognition isn't available on this phone.") }
+    }
+
+    @Deprecated("simple")
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        if (req == 100 && res == RESULT_OK) {
+            val said = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() ?: return
+            handle(said.lowercase(Locale.getDefault()).trim())
+        }
+    }
+
+    private fun handle(c: String) {
+        out.text = "“$c”"
+        try {
+            when {
+                c.startsWith("open ") -> openApp(c.removePrefix("open ").trim())
+                c.startsWith("launch ") -> openApp(c.removePrefix("launch ").trim())
+                c.startsWith("call ") -> call(c.removePrefix("call ").trim())
+                c.startsWith("text ") || c.startsWith("message ") -> sms(c.substringAfter(" ").trim())
+                c.startsWith("set timer") -> timer(c)
+                c.startsWith("set alarm") || c.startsWith("wake me") -> alarm(c)
+                c.startsWith("navigate to ") || c.startsWith("directions to ") ->
+                    go(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(c.substringAfter(" to ")))), "Navigating, sir.")
+                c.startsWith("play ") -> go(Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                    .putExtra(SearchManager.QUERY, c.removePrefix("play ")), "Playing ${c.removePrefix("play ")}.")
+                else -> go(Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, c), "Searching for that, sir.")
+            }
+        } catch (e: Exception) { say("I couldn't do that one, sir.") }
+    }
+
+    private fun go(i: Intent, msg: String) { say(msg); startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+
+    private fun openApp(name: String) {
+        val pm = packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == name }
+            ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(name) }
+        val intent = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+        if (hit == null || intent == null) say("I can't find an app called $name.") else go(intent, "Opening ${hit.loadLabel(pm)}.")
+    }
+
+    private fun number(name: String): String? {
+        if (name.replace(" ", "").all { it.isDigit() || it == '+' }) return name.replace(" ", "")
+        if (checkSelfPermission(READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+        contentResolver.query(Phone.CONTENT_URI, arrayOf(Phone.NUMBER), "${Phone.DISPLAY_NAME} LIKE ?", arrayOf("%$name%"), null)
+            ?.use { if (it.moveToFirst()) return it.getString(0) }
+        return null
+    }
+
+    private fun call(name: String) {
+        val n = number(name) ?: return say("I can't find $name in your contacts.")
+        val act = if (checkSelfPermission(CALL_PHONE) == PackageManager.PERMISSION_GRANTED) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        go(Intent(act, Uri.parse("tel:$n")), "Calling $name.")
+    }
+
+    private fun sms(rest: String) {
+        val name = rest.substringBefore(" saying").substringBefore(" that").trim()
+        val body = if (" saying " in rest) rest.substringAfter(" saying ") else ""
+        val n = number(name) ?: return say("I can't find $name in your contacts.")
+        go(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$n")).putExtra("sms_body", body), "Texting $name. Please press send.")
+    }
+
+    private fun timer(c: String) {
+        val m = Regex("(\\d+)\\s*(second|minute|hour)").find(c) ?: return say("For how long, sir?")
+        val v = m.groupValues[1].toInt()
+        val secs = v * when (m.groupValues[2]) { "hour" -> 3600; "minute" -> 60; else -> 1 }
+        go(Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, secs).putExtra(AlarmClock.EXTRA_SKIP_UI, true), "Timer set.")
+    }
+
+    private fun alarm(c: String) {
+        val m = Regex("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.)?").find(c) ?: return say("What time, sir?")
+        var h = m.groupValues[1].toInt(); val min = m.groupValues[2].ifEmpty { "0" }.toInt()
+        val ap = m.groupValues[3]
+        if (ap.startsWith("p") && h < 12) h += 12
+        if (ap.startsWith("a") && h == 12) h = 0
+        go(Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, min), "Alarm set for $h:${"%02d".format(min)}.")
+    }
+
+    override fun onDestroy() { tts.shutdown(); super.onDestroy() }
+}
